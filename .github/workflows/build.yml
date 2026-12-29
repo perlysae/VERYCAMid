@@ -1,0 +1,12 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen
+      - run: xcodebuild -project VERYCAMid.xcodeproj -scheme VERYCAMid -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+      - run: mkdir Payload && cp -r build/Build/Products/Release-iphoneos/VERYCAMid.app Payload/ && zip -r VERYCAMid.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with: {name: VERYCAMid-ipa, path: VERYCAMid.ipa}
