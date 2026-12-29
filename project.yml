@@ -1,7 +1,7 @@
-name: CineCam
-options: {bundleIdPrefix: com.cinecam}
+name: VERYCAMid
+options: {bundleIdPrefix: com.verycamid}
 targets:
-  CineCam:
+  VERYCAMid:
     type: application
     platform: iOS
     deploymentTarget: "15.0"
