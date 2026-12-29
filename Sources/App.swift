@@ -1,7 +1,7 @@
 import SwiftUI
 import AVFoundation
 
-@main struct CineCamApp: App {
+@main struct VERYCAMidApp: App {
     var body: some Scene { WindowGroup { ContentView() } }
 }
 
@@ -116,7 +116,7 @@ struct ContentView: View {
 
                 Group {
                     if panel == 1 {
-                        HStack { Text("ƒ"); Slider(value: $cam.blur, in: 0...20) }
+                        HStack { Text("ƒ"); Slider(value: $cam.blur, in: 0...24) }
                     } else if panel == 2 {
                         HStack { Text(String(format: "%+.1f", cam.exposure)).monospacedDigit(); Slider(value: $cam.exposure, in: -2...2) }
                     } else {
@@ -126,13 +126,14 @@ struct ContentView: View {
                 .font(.system(size: 13, weight: .semibold)).accentColor(.yellow)
                 .frame(height: 34).padding(.horizontal, 24)
 
-                Text("CINEMATIC").font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.yellow).padding(.horizontal, 16).padding(.vertical, 7).glass()
-
-                HStack(spacing: 40) {
+                HStack {
                     icon("f.cursive", panel == 1) { panel = panel == 1 ? 0 : 1 }
+                    Spacer()
+                    Text("CINEMATIC").font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.yellow).padding(.horizontal, 16).padding(.vertical, 8).glass()
+                    Spacer()
                     icon("plusminus.circle", panel == 2) { panel = panel == 2 ? 0 : 2 }
-                }
+                }.padding(.horizontal, 32)
 
                 HStack {
                     Button { if let u = URL(string: "photos-redirect://") { UIApplication.shared.open(u) } } label: {

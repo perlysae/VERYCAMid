@@ -4,11 +4,11 @@ import Photos
 import UIKit
 import VideoToolbox
 
-final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureMetadataOutputObjectsDelegate {
     @Published var status = "Loading..."
     @Published var recording = false
     @Published var zoom = 1.0
-    @Published var blur = 10.0
+    @Published var blur = 14.0
     @Published var exposure = 0.0 { didSet { let v = Float(exposure); tune { $0.setExposureTargetBias(max($0.minExposureTargetBias, min(v, $0.maxExposureTargetBias)), completionHandler: nil) } } }
     @Published var torch = false { didSet { let on = torch; tune { if $0.hasTorch { $0.torchMode = on ? .on : .off } } } }
     @Published var hdr = UserDefaults.standard.bool(forKey: "hdr") {
@@ -22,6 +22,9 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
     @Published var thumbnail: UIImage?
     @Published var recordStart = Date()
     private var focusLocked = false
+    private var lastMask: CIImage?
+    private var lastTap = Date.distantPast
+    private let faces = AVCaptureMetadataOutput()
     private var device: AVCaptureDevice?
     private var point = CGPoint(x: 0.5, y: 0.5)
 
@@ -51,7 +54,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
     func tap(_ p: CGPoint) {
         if locked { toggleLock() }
         let z = CGFloat(zoom)
-        queue.async { self.point = CGPoint(x: 0.5 + (p.x - 0.5) / z, y: 0.5 + (p.y - 0.5) / z) }
+        queue.async {
+            self.lastTap = Date()
+            self.point = CGPoint(x: 0.5 + (p.x - 0.5) / z, y: 0.5 + (p.y - 0.5) / z)
+        }
     }
     let display = AVSampleBufferDisplayLayer()
 
@@ -100,6 +106,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         session.addOutput(depth)
         if session.canAddOutput(audio) { session.addOutput(audio) }
 
+        if session.canAddOutput(faces) { session.addOutput(faces) }
         let formats = device.formats.filter {
             let d = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
             return d.width <= 1920 && !$0.supportedDepthDataFormats.isEmpty
@@ -126,6 +133,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
             c.preferredVideoStabilizationMode = .standard
         }
         depth.isFilteringEnabled = true
+        if faces.availableMetadataObjectTypes.contains(.face) {
+            faces.metadataObjectTypes = [.face]
+            faces.setMetadataObjectsDelegate(self, queue: queue)
+        }
         session.commitConfiguration()
 
         sync = AVCaptureDataOutputSynchronizer(dataOutputs: [video, depth])
@@ -154,27 +165,41 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         if let d = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData, !d.depthDataWasDropped {
             let map = d.depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32).depthDataMap
             updateFocus(map)
-            var mask = CIImage(cvPixelBuffer: map, options: [.colorSpace: NSNull()])
-            mask = mask.transformed(by: CGAffineTransform(scaleX: image.extent.width / mask.extent.width,
-                                                          y: image.extent.height / mask.extent.height))
-            // makin jauh dari titik fokus (ke belakang) = makin putih = makin blur
-            let gain: CGFloat = 2
-            let row = CIVector(x: -gain, y: 0, z: 0, w: 0)
-            let bias = gain * (CGFloat(focus) - 0.1)
-            mask = mask.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": row, "inputGVector": row, "inputBVector": row,
-                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-                "inputBiasVector": CIVector(x: bias, y: bias, z: bias, w: 1)
-            ]).applyingFilter("CIColorClamp")
-            // blur dihitung di setengah resolusi biar enteng, subjek tetap tajam
-            if blur > 0.5 {
-                let half = CGAffineTransform(scaleX: 0.5, y: 0.5)
-                let soft = image.transformed(by: half).clampedToExtent()
-                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blur / 2])
-                    .transformed(by: half.inverted()).cropped(to: image.extent)
-                image = soft.applyingFilter("CIBlendWithMask", parameters: [
-                    kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: mask])
+            var m = CIImage(cvPixelBuffer: map, options: [.colorSpace: NSNull()])
+            m = m.transformed(by: CGAffineTransform(scaleX: image.extent.width / m.extent.width,
+                                                    y: image.extent.height / m.extent.height))
+            // blur grows with distance from the focus plane, relative to the subject
+            let k = 2.5 / CGFloat(max(focus, 0.3))
+            func side(_ sign: CGFloat) -> CIImage {
+                let row = CIVector(x: sign * k, y: 0, z: 0, w: 0)
+                let bias = -sign * k * CGFloat(focus) - 0.2
+                return m.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": row, "inputGVector": row, "inputBVector": row,
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                    "inputBiasVector": CIVector(x: bias, y: bias, z: bias, w: 1)
+                ]).applyingFilter("CIColorClamp")
             }
+            // background (-1) and foreground (+1)
+            lastMask = side(-1).applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: side(1)])
+                .clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 4])
+                .cropped(to: image.extent)
+        }
+        // reuse the last mask when a depth frame drops, so blur does not flicker
+        if blur > 0.5, let mask = lastMask {
+            let half = CGAffineTransform(scaleX: 0.5, y: 0.5)
+            let small = image.transformed(by: half)
+            let soft = small.clampedToExtent()
+                .applyingFilter("CIMaskedVariableBlur", parameters: [
+                    "inputMask": mask.transformed(by: half), kCIInputRadiusKey: blur])
+                .cropped(to: small.extent)
+                .transformed(by: half.inverted())
+            let blend = mask.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 3, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 3, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 3, w: 0)]).applyingFilter("CIColorClamp")
+            image = soft.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: blend]).cropped(to: image.extent)
         }
 
         // zoom 1x / 3x lewat crop, lalu skala ke 1080x1920
@@ -207,9 +232,23 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         let h = CVPixelBufferGetHeight(map), w = CVPixelBufferGetWidth(map)
         let y = max(0, min(h - 1, Int(point.y * CGFloat(h))))
         let x = max(0, min(w - 1, Int(point.x * CGFloat(w))))
-        let row = base + y * CVPixelBufferGetBytesPerRow(map)
-        let value = row.assumingMemoryBound(to: Float32.self)[x]
-        if !focusLocked, value.isFinite { focus += (value - focus) * 0.15 }
+        let stride = CVPixelBufferGetBytesPerRow(map)
+        var values: [Float32] = []
+        for dy in -3...3 {
+            for dx in -3...3 {
+                let row = base + max(0, min(h - 1, y + dy * 2)) * stride
+                let v = row.assumingMemoryBound(to: Float32.self)[max(0, min(w - 1, x + dx * 2))]
+                if v.isFinite { values.append(v) }
+            }
+        }
+        if !focusLocked, !values.isEmpty { focus += (values.sorted()[values.count / 2] - focus) * 0.2 }
+    }
+
+    // auto focus on the largest face, unless the user tapped in the last 5 seconds
+    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
+        guard !focusLocked, Date().timeIntervalSince(lastTap) > 5,
+              let face = objects.map({ $0.bounds }).max(by: { $0.width * $0.height < $1.width * $1.height }) else { return }
+        point = CGPoint(x: 1 - face.midY, y: face.midX)
     }
 
     private func show(_ buffer: CVPixelBuffer, _ time: CMTime) {
