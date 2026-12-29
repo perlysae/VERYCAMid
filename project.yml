@@ -1,0 +1,18 @@
+name: CineCam
+options: {bundleIdPrefix: com.cinecam}
+targets:
+  CineCam:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources: [Sources]
+    settings: {TARGETED_DEVICE_FAMILY: "1", SWIFT_VERSION: "5.0"}
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: VERYCAMid
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: Used to record video
+        NSMicrophoneUsageDescription: Used to record audio
+        NSPhotoLibraryAddUsageDescription: Used to save videos
