@@ -4,6 +4,7 @@ import Photos
 import UIKit
 import VideoToolbox
 import Vision
+import Photos
 
 final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureMetadataOutputObjectsDelegate {
     @Published var status = "Loading..."
@@ -44,6 +45,46 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         g.redGain = max(1, min(top, g.redGain)); g.greenGain = max(1, min(top, g.greenGain)); g.blueGain = max(1, min(top, g.blueGain))
         d.setWhiteBalanceModeLocked(with: g, completionHandler: nil)
     }
+    @Published var portrait = false {
+        didSet { let p = portrait, c = classic; queue.async { self.portraitOn = p; self.outH = c ? 1440 : 1920 } }
+    }
+    @Published var light = "Natural" { didSet { let v = light; queue.async { self.lightV = v } } }
+    static let lights = ["Natural", "Studio", "Contour", "Stage", "Mono"]
+    private var portraitOn = false
+    private var lightV = "Natural"
+    private var wantPhoto = false
+
+    func snap() { queue.async { self.wantPhoto = true } }
+
+    private func savePhoto(_ image: CIImage) {
+        guard let cg = context.createCGImage(image, from: image.extent) else { return }
+        let photo = UIImage(cgImage: cg)
+        DispatchQueue.main.async { self.thumbnail = photo }
+        PHPhotoLibrary.shared().performChanges({ _ = PHAssetChangeRequest.creationRequestForAsset(from: photo) }) { ok, _ in
+            self.say(ok ? "Photo saved to Photos" : "Save failed")
+        }
+    }
+
+    // portrait lighting, applied around the AI cutout
+    private func lit(_ i: CIImage) -> CIImage {
+        guard lightV != "Natural", let m = aiMask else { return i }
+        let mask = m.transformed(by: CGAffineTransform(scaleX: i.extent.width / m.extent.width,
+                                                       y: i.extent.height / m.extent.height))
+        func mix(_ front: CIImage, _ back: CIImage) -> CIImage {
+            front.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: back, kCIInputMaskImageKey: mask]).cropped(to: i.extent)
+        }
+        func exposed(_ ev: Double) -> CIImage { i.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: ev]) }
+        let black = CIImage(color: CIColor.black).cropped(to: i.extent)
+        switch lightV {
+        case "Studio": return mix(exposed(0.45), i)
+        case "Contour": return mix(i.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1.2]), exposed(-0.4))
+        case "Stage": return mix(i, black)
+        case "Mono": return mix(i.applyingFilter("CIPhotoEffectNoir"), black)
+        default: return i
+        }
+    }
+
     private var depthHistory: [Float32] = []
     private var aiMask: CIImage?
     private var objectBusy = false
@@ -298,6 +339,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         let e = image.extent
         smoothZoom += (CGFloat(zoom) - smoothZoom) * 0.18
         let z = smoothZoom
+        if portraitOn { image = lit(image) }
         let cw = min(e.width, e.height * 1080 / outH) / z
         let ch = cw * outH / 1080
         frac = CGSize(width: cw / e.width, height: ch / e.height)
@@ -314,6 +356,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         context.render(image, to: buffer)
         let time = CMSampleBufferGetPresentationTimeStamp(sample)
         show(buffer, time)
+        if wantPhoto { wantPhoto = false; savePhoto(image) }
         record(buffer, image, time)
     }
 

@@ -42,6 +42,9 @@ struct ContentView: View {
     @State private var zoomStart: Double?
     @State private var settings = false
     @State private var warning = false
+    @State private var menu = false
+    @State private var timer = 0
+    @State private var count = 0
     @State private var panel = 0   // 1 blur, 2 exposure, 3 styles
 
     private func icon(_ name: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
@@ -90,7 +93,7 @@ struct ContentView: View {
             .simultaneousGesture(MagnificationGesture()
                 .onChanged { m in
                     if zoomStart == nil { zoomStart = cam.zoom }
-                    cam.zoom = max(1, min(3, (zoomStart ?? 1) * Double(m)))
+                    cam.zoom = max(1, min(5, (zoomStart ?? 1) * Double(m)))
                 }
                 .onEnded { _ in zoomStart = nil })
         }.ignoresSafeArea()
@@ -126,92 +129,156 @@ struct ContentView: View {
         }.padding(10).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28))
     }
 
+    private func shoot() {
+        if count > 0 { return }
+        if timer == 0 { capture(); return }
+        count = timer
+        tick()
+    }
+    private func tick() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            count -= 1
+            if count > 0 { tick() } else { capture() }
+        }
+    }
+    private func capture() {
+        cam.snap()
+    }
+
+    private var fNumber: String { String(format: "%.1f", 16 - cam.blur / 24 * 14.6) }
+
+    private var topBar: some View {
+        HStack {
+            icon(cam.torch ? "bolt.fill" : "bolt.slash.fill", cam.torch) { cam.torch.toggle() }
+            Spacer()
+            Button { panel = panel == 1 ? 0 : 1 } label: {
+                tag(cam.portrait ? "ƒ \(fNumber)" : ["HD", "HDR10", "Dolby Vision"][cam.hdr] + (cam.locked ? " · LOCK" : ""), .yellow)
+            }
+            Spacer()
+            icon("gearshape", settings) { settings = true }
+        }
+    }
+
+    private var zoomButton: some View {
+        Button {
+            let next: [Double] = [2, 3, 5]
+            cam.zoom = next.first { $0 > cam.zoom + 0.05 } ?? 1
+        } label: {
+            Text(String(format: cam.zoom == cam.zoom.rounded() ? "%.0f×" : "%.1f×", cam.zoom))
+                .font(.system(size: 15, weight: .semibold, design: .rounded)).monospacedDigit()
+                .foregroundColor(.yellow).frame(width: 52, height: 52)
+        }.glass()
+    }
+
+    private func item(_ name: String, _ title: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
+        VStack(spacing: 6) {
+            icon(name, on, action)
+            Text(title).font(.system(size: 11, weight: .medium))
+        }.frame(maxWidth: .infinity)
+    }
+
+    private var controls: some View {
+        VStack(spacing: 14) {
+            HStack {
+                item(cam.torch ? "bolt.fill" : "bolt.slash.fill", "FLASH", cam.torch) { cam.torch.toggle() }
+                item("timer", timer == 0 ? "TIMER" : "\(timer)s", timer > 0) { timer = timer == 0 ? 3 : (timer == 3 ? 10 : 0) }
+                item("plusminus", "EXPOSURE", panel == 2) { panel = 2; menu = false }
+            }
+            HStack {
+                item("camera.filters", "FILTER", panel == 3) { panel = 3; menu = false }
+                item("f.cursive", "DEPTH", panel == 1) { panel = 1; menu = false }
+                item("grid", "GRID", grid) { grid.toggle() }
+            }
+        }.padding(16).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 30))
+    }
+
+    @ViewBuilder private var panelView: some View {
+        if menu {
+            controls
+        } else if panel == 1 {
+            HStack { Text("ƒ \(fNumber)").monospacedDigit(); Slider(value: $cam.blur, in: 0...24) }
+                .padding(.horizontal, 16).padding(.vertical, 6).glass()
+        } else if panel == 2 {
+            HStack { Text(String(format: "%+.1f", cam.exposure)).monospacedDigit(); Slider(value: $cam.exposure, in: -2...2) }
+                .padding(.horizontal, 16).padding(.vertical, 6).glass()
+        } else if panel == 3 {
+            stylePanel
+        } else if cam.portrait {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack { ForEach(Camera.lights, id: \.self) { n in
+                    Button { cam.light = n } label: { tag(n, cam.light == n ? .yellow : .white) }
+                } }
+            }
+        } else {
+            Text(cam.status).font(.system(size: 12, weight: .semibold)).shadow(radius: 3)
+        }
+    }
+
+    private var shutter: some View {
+        Button { if cam.portrait { shoot() } else { cam.toggle() } } label: {
+            RoundedRectangle(cornerRadius: cam.recording ? 7 : 31)
+                .fill(cam.portrait ? Color.white : Color.red)
+                .frame(width: cam.recording ? 32 : 62, height: cam.recording ? 32 : 62)
+                .frame(width: 72, height: 72)
+                .overlay(Circle().stroke(Color.white.opacity(0.7), lineWidth: 4))
+        }
+    }
+
+    private func mode(_ title: String, _ isPortrait: Bool) -> some View {
+        Button { if !cam.recording { cam.portrait = isPortrait; panel = 0 } } label: {
+            Text(title).font(.system(size: 13, weight: .semibold))
+                .foregroundColor(cam.portrait == isPortrait ? .yellow : .white)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(Capsule().fill(Color.white.opacity(cam.portrait == isPortrait ? 0.18 : 0)))
+        }
+    }
+
+    private var bottomBar: some View {
+        HStack {
+            Button { if let u = URL(string: "photos-redirect://") { UIApplication.shared.open(u) } } label: {
+                Group {
+                    if let t = cam.thumbnail { Image(uiImage: t).resizable().scaledToFill() }
+                    else { Color.white.opacity(0.15) }
+                }.frame(width: 48, height: 48).clipShape(Circle())
+            }
+            Spacer()
+            HStack(spacing: 2) { mode("CINEMATIC", false); mode("PORTRAIT", true) }.padding(4).glass()
+            Spacer()
+            icon(cam.locked ? "lock.fill" : "lock.open", cam.locked) { cam.toggleLock() }
+        }
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             viewfinder
-            VStack(spacing: 10) {
-                HStack {
-                    icon(cam.torch ? "bolt.fill" : "bolt.slash.fill", cam.torch) { cam.torch.toggle() }
-                    Spacer()
-                    tag(["HD · 30", "HDR10 · 30", "Dolby Vision · 30"][cam.hdr])
-                    Spacer()
-                    icon("grid", grid) { grid.toggle() }
-                    icon("gearshape", settings) { settings = true }
-                }
+            VStack(spacing: 12) {
+                topBar
                 if cam.recording {
                     TimelineView(.periodic(from: cam.recordStart, by: 1)) { t in
                         let n = max(0, Int(t.date.timeIntervalSince(cam.recordStart).rounded()))
-                        Text(String(format: "%02d:%02d:%02d", n / 3600, n / 60 % 60, n % 60))
+                        Text(String(format: "%02d:%02d", n / 60, n % 60))
                             .monospacedDigit().padding(.horizontal, 8).padding(.vertical, 3)
                             .background(Color.red).cornerRadius(5)
                     }
                 }
-                if cam.locked { tag("AE/AF LOCK", .yellow) }
                 Spacer()
-
-                HStack(spacing: 6) {
-                    ForEach([1.0, 2.0, 3.0], id: \.self) { z in
-                        let on = cam.zoom >= z && cam.zoom < z + 1
-                        Text(on ? String(format: "%.1f×", cam.zoom) : "\(Int(z))")
-                            .font(.system(size: on ? 12 : 13, weight: .semibold, design: .rounded))
-                            .foregroundColor(on ? .yellow : .white)
-                            .frame(width: on ? 40 : 30, height: on ? 40 : 30)
-                            .background(Circle().fill(Color.black.opacity(0.4)))
-                            .onTapGesture { cam.zoom = z }
-                    }
-                }.padding(4).glass()
-                // slide across the zoom pill for smooth 1x to 3x
-                .simultaneousGesture(DragGesture(minimumDistance: 8)
-                    .onChanged { v in
-                        if zoomStart == nil { zoomStart = cam.zoom }
-                        cam.zoom = max(1, min(3, (zoomStart ?? 1) + Double(v.translation.width) / 80))
-                    }
-                    .onEnded { _ in zoomStart = nil })
-
-                if panel == 1 {
-                    HStack { Text("ƒ"); Slider(value: $cam.blur, in: 0...24) }.padding(.horizontal, 16).padding(.vertical, 4).glass()
-                } else if panel == 2 {
-                    HStack { Text(String(format: "%+.1f", cam.exposure)).monospacedDigit(); Slider(value: $cam.exposure, in: -2...2) }
-                        .padding(.horizontal, 16).padding(.vertical, 4).glass()
-                } else if panel == 3 {
-                    stylePanel
-                } else {
-                    Text(cam.status).font(.system(size: 12, weight: .semibold)).shadow(radius: 3)
-                }
-
-                HStack {
-                    icon("f.cursive", panel == 1) { panel = panel == 1 ? 0 : 1 }
-                    icon("plusminus.circle", panel == 2) { panel = panel == 2 ? 0 : 2 }
-                    Spacer()
-                    tag("CINEMATIC", .yellow)
-                    Spacer()
-                    icon("camera.filters", panel == 3) { panel = panel == 3 ? 0 : 3 }
-                    icon(cam.locked ? "lock.fill" : "lock.open", cam.locked) { cam.toggleLock() }
-                }
-
+                if count > 0 { Text("\(count)").font(.system(size: 80, weight: .bold)); Spacer() }
+                panelView
                 ZStack {
-                    Button(action: cam.toggle) {
-                        RoundedRectangle(cornerRadius: cam.recording ? 7 : 31).fill(Color.red)
-                            .frame(width: cam.recording ? 32 : 62, height: cam.recording ? 32 : 62)
-                            .frame(width: 72, height: 72)
-                            .overlay(Circle().stroke(Color.white, lineWidth: 4))
-                    }
+                    shutter
                     HStack {
-                        Button { if let u = URL(string: "photos-redirect://") { UIApplication.shared.open(u) } } label: {
-                            Group {
-                                if let t = cam.thumbnail { Image(uiImage: t).resizable().scaledToFill() }
-                                else { Color.white.opacity(0.15) }
-                            }.frame(width: 48, height: 48).clipShape(Circle())
-                        }
+                        zoomButton
                         Spacer()
+                        icon("circle.grid.3x3.fill", menu) { menu.toggle(); panel = 0 }
                     }.padding(.horizontal, 12)
                 }
+                bottomBar
             }.padding(.horizontal, 16).padding(.bottom, 8)
         }
         .foregroundColor(.white).accentColor(.yellow)
         .preferredColorScheme(.dark)
-        .animation(.spring(response: 0.3), value: cam.zoom)
+        .animation(.spring(response: 0.3), value: menu)
         .onAppear(perform: cam.start)
         .sheet(isPresented: $settings) { settingsView }
     }
