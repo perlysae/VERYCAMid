@@ -11,13 +11,25 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
     @Published var blur = 14.0
     @Published var exposure = 0.0 { didSet { let v = Float(exposure); tune { $0.setExposureTargetBias(max($0.minExposureTargetBias, min(v, $0.maxExposureTargetBias)), completionHandler: nil) } } }
     @Published var torch = false { didSet { let on = torch; tune { if $0.hasTorch { $0.torchMode = on ? .on : .off } } } }
-    @Published var hdr = UserDefaults.standard.bool(forKey: "hdr") {
-        didSet { let on = hdr; UserDefaults.standard.set(on, forKey: "hdr"); queue.async { self.hdrOn = on } }
+    // 0 off, 1 HDR10, 2 Dolby Vision
+    @Published var hdr = UserDefaults.standard.integer(forKey: "hdrMode") {
+        didSet { let v = hdr; UserDefaults.standard.set(v, forKey: "hdrMode"); queue.async { self.hdrMode = v } }
     }
-    private var hdrOn = UserDefaults.standard.bool(forKey: "hdr")
+    @Published var classic = UserDefaults.standard.bool(forKey: "43") {
+        didSet { let v = classic; UserDefaults.standard.set(v, forKey: "43"); queue.async { self.outH = v ? 1440 : 1920 } }
+    }
+    @Published var style = "Standard" { didSet { let v = style; queue.async { self.look = v } } }
+    static let styles = ["Standard", "Rich", "Vibrant", "Warm", "Cool", "Rose", "B&W"]
+    private var hdrMode = UserDefaults.standard.integer(forKey: "hdrMode")
+    private var outH: CGFloat = UserDefaults.standard.bool(forKey: "43") ? 1440 : 1920
+    private var look = "Standard"
+    private var frac = CGSize(width: 1, height: 1)
+    private var pool43: CVPixelBufferPool?
+    private var hdrPool43: CVPixelBufferPool?
     private var hdrPool: CVPixelBufferPool?
     private var recordingHDR = false
-    private let hdrSpace = CGColorSpace(name: CGColorSpace.itur_2100_PQ)!
+    private let pqSpace = CGColorSpace(name: CGColorSpace.itur_2100_PQ)!
+    private let hlgSpace = CGColorSpace(name: CGColorSpace.itur_2100_HLG)!
     @Published var locked = false
     @Published var thumbnail: UIImage?
     @Published var recordStart = Date()
@@ -53,10 +65,9 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
 
     func tap(_ p: CGPoint) {
         if locked { toggleLock() }
-        let z = CGFloat(zoom)
         queue.async {
             self.lastTap = Date()
-            self.point = CGPoint(x: 0.5 + (p.x - 0.5) / z, y: 0.5 + (p.y - 0.5) / z)
+            self.point = CGPoint(x: 0.5 + (p.x - 0.5) * self.frac.width, y: 0.5 + (p.y - 0.5) * self.frac.height)
         }
     }
     let display = AVSampleBufferDisplayLayer()
@@ -142,16 +153,16 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         sync = AVCaptureDataOutputSynchronizer(dataOutputs: [video, depth])
         sync?.setDelegate(self, queue: queue)
         audio.setSampleBufferDelegate(self, queue: queue)
-        CVPixelBufferPoolCreate(nil, nil, [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey: 1080, kCVPixelBufferHeightKey: 1920,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
-        ] as CFDictionary, &pool)
-        CVPixelBufferPoolCreate(nil, nil, [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-            kCVPixelBufferWidthKey: 1080, kCVPixelBufferHeightKey: 1920,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
-        ] as CFDictionary, &hdrPool)
+        func make(_ format: OSType, _ height: Int) -> CVPixelBufferPool? {
+            var p: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(nil, nil, [
+                kCVPixelBufferPixelFormatTypeKey: format, kCVPixelBufferWidthKey: 1080, kCVPixelBufferHeightKey: height,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &p)
+            return p
+        }
+        pool = make(kCVPixelFormatType_32BGRA, 1920); pool43 = make(kCVPixelFormatType_32BGRA, 1440)
+        hdrPool = make(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 1920)
+        hdrPool43 = make(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 1440)
         session.startRunning()
         say("1080p 30fps · tap to focus")
     }
@@ -159,7 +170,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
     func dataOutputSynchronizer(_ s: AVCaptureDataOutputSynchronizer, didOutput data: AVCaptureSynchronizedDataCollection) {
         guard let v = data.synchronizedData(for: video) as? AVCaptureSynchronizedSampleBufferData,
               !v.sampleBufferWasDropped,
-              let pixels = CMSampleBufferGetImageBuffer(v.sampleBuffer), let pool = pool else { return }
+              let pixels = CMSampleBufferGetImageBuffer(v.sampleBuffer), let pool = outH == 1440 ? pool43 : pool else { return }
         var image = CIImage(cvPixelBuffer: pixels)
 
         if let d = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData, !d.depthDataWasDropped {
@@ -187,11 +198,11 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         }
         // reuse the last mask when a depth frame drops, so blur does not flicker
         if blur > 0.5, let mask = lastMask {
-            let half = CGAffineTransform(scaleX: 0.5, y: 0.5)
+            let half = CGAffineTransform(scaleX: 0.35, y: 0.35)
             let small = image.transformed(by: half)
             let soft = small.clampedToExtent()
                 .applyingFilter("CIMaskedVariableBlur", parameters: [
-                    "inputMask": mask.transformed(by: half), kCIInputRadiusKey: blur])
+                    "inputMask": mask.transformed(by: half), kCIInputRadiusKey: blur * 0.7])
                 .cropped(to: small.extent)
                 .transformed(by: half.inverted())
             let blend = mask.applyingFilter("CIColorMatrix", parameters: [
@@ -206,15 +217,15 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         let e = image.extent
         smoothZoom += (CGFloat(zoom) - smoothZoom) * 0.18
         let z = smoothZoom
-        let crop = e.insetBy(dx: e.width * (1 - 1 / z) / 2, dy: e.height * (1 - 1 / z) / 2)
-        image = image.cropped(to: crop)
+        let cw = min(e.width, e.height * 1080 / outH) / z
+        let ch = cw * outH / 1080
+        frac = CGSize(width: cw / e.width, height: ch / e.height)
+        let crop = CGRect(x: e.midX - cw / 2, y: e.midY - ch / 2, width: cw, height: ch)
+        image = styled(image.cropped(to: crop)
             .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
             .clampedToExtent()
-            .applyingFilter("CILanczosScaleTransform", parameters: [
-                kCIInputScaleKey: 1920 / crop.height,
-                kCIInputAspectRatioKey: (1080 / crop.width) / (1920 / crop.height)])
-            .cropped(to: CGRect(x: 0, y: 0, width: 1080, height: 1920))
-            .applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: 0.25])
+            .transformed(by: CGAffineTransform(scaleX: 1080 / cw, y: 1080 / cw)))
+            .cropped(to: CGRect(x: 0, y: 0, width: 1080, height: outH))
 
         var out: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
@@ -223,6 +234,26 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         let time = CMSampleBufferGetPresentationTimeStamp(v.sampleBuffer)
         show(buffer, time)
         record(buffer, image, time)
+    }
+
+    private func styled(_ i: CIImage) -> CIImage {
+        func controls(_ sat: Double, _ con: Double) -> CIImage {
+            i.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: sat, kCIInputContrastKey: con])
+        }
+        func gains(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CIImage {
+            i.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: r, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: b, w: 0)])
+        }
+        switch look {
+        case "Rich": return controls(1.05, 1.12)
+        case "Vibrant": return controls(1.3, 1.04)
+        case "Warm": return gains(1.08, 1.0, 0.88)
+        case "Cool": return gains(0.9, 1.0, 1.1)
+        case "Rose": return gains(1.08, 0.96, 0.98)
+        case "B&W": return controls(0, 1.08)
+        default: return i
+        }
     }
 
     private func updateFocus(_ map: CVPixelBuffer) {
@@ -282,21 +313,26 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mov")
             guard let w = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return }
             var videoSettings: [String: Any] = [
-                AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1080, AVVideoHeightKey: 1920,
+                AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1080, AVVideoHeightKey: Int(image.extent.height),
                 AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 20_000_000, AVVideoExpectedSourceFrameRateKey: 30]]
             recordingHDR = false
-            if hdrOn {
+            if hdrMode > 0 {
                 var h = videoSettings
                 h[AVVideoCodecKey] = AVVideoCodecType.hevc
                 h[AVVideoColorPropertiesKey] = [
                     AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
-                    AVVideoTransferFunctionKey: AVVideoTransferFunction_SMPTE_ST_2084_PQ,
+                    AVVideoTransferFunctionKey: hdrMode == 2 ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ,
                     AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020]
                 h[AVVideoCompressionPropertiesKey] = [
                     AVVideoAverageBitRateKey: 20_000_000, AVVideoExpectedSourceFrameRateKey: 30,
                     AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String] as [String: Any]
+                if hdrMode == 2, var c = h[AVVideoCompressionPropertiesKey] as? [String: Any] {
+                    // ask VideoToolbox to generate Dolby Vision 8.4 metadata
+                    c[kVTCompressionPropertyKey_HDRMetadataInsertionMode as String] = kVTHDRMetadataInsertionMode_Auto as String
+                    h[AVVideoCompressionPropertiesKey] = c
+                }
                 if w.canApply(outputSettings: h, forMediaType: .video) { videoSettings = h; recordingHDR = true }
-                else { say("HDR10 not supported, recording SDR") }
+                else { say("HDR not supported, recording SDR") }
             }
             let vi = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
             let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [
@@ -311,13 +347,17 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         guard vIn?.isReadyForMoreMediaData == true else { return }
         if !recordingHDR { adaptor?.append(buffer, withPresentationTime: time); return }
         var out: CVPixelBuffer?
-        if let p = hdrPool { CVPixelBufferPoolCreatePixelBuffer(nil, p, &out) }
+        if let p = image.extent.height == 1440 ? hdrPool43 : hdrPool { CVPixelBufferPoolCreatePixelBuffer(nil, p, &out) }
         guard let target = out else { return }
         // lift highlights only (linear light), midtones stay close to SDR
-        let curve = CIVector(x: 0, y: 1, z: 0, w: 1.5)
+        let curve = CIVector(x: 0, y: 1, z: 0, w: hdrMode == 2 ? 3 : 1.5)
         let bright = image.applyingFilter("CIColorPolynomial", parameters: [
             "inputRedCoefficients": curve, "inputGreenCoefficients": curve, "inputBlueCoefficients": curve])
-        context.render(bright, to: target, bounds: bright.extent, colorSpace: hdrSpace)
+        context.render(bright, to: target, bounds: bright.extent, colorSpace: hdrMode == 2 ? hlgSpace : pqSpace)
+        CVBufferSetAttachment(target, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(target, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(target, kCVImageBufferTransferFunctionKey,
+                              hdrMode == 2 ? kCVImageBufferTransferFunction_ITU_R_2100_HLG : kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
         adaptor?.append(target, withPresentationTime: time)
     }
 
