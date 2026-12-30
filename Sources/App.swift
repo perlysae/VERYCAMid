@@ -7,13 +7,14 @@ import AVFoundation
 
 struct Preview: UIViewRepresentable {
     let layer: AVSampleBufferDisplayLayer
+    let fill: Bool
     final class Host: UIView {
         override func layoutSubviews() { super.layoutSubviews(); layer.sublayers?.first?.frame = bounds }
     }
     func makeUIView(context: Context) -> Host {
-        let v = Host(); layer.videoGravity = .resizeAspect; v.layer.addSublayer(layer); return v
+        let v = Host(); v.layer.addSublayer(layer); return v
     }
-    func updateUIView(_ v: Host, context: Context) {}
+    func updateUIView(_ v: Host, context: Context) { layer.videoGravity = fill ? .resizeAspectFill : .resizeAspect }
 }
 
 // Kaca: asli di iOS 26+, tiruan di iOS 15-18
@@ -37,148 +38,210 @@ struct ContentView: View {
     @StateObject private var cam = Camera()
     @State private var grid = false
     @State private var pressStart: Date?
+    @State private var box: CGPoint?
     @State private var settings = false
-    @State private var heatWarning = false
-    @State private var panel = 0   // 1 = blur, 2 = exposure
+    @State private var warning = false
+    @State private var panel = 0   // 1 blur, 2 exposure, 3 styles
 
     private func icon(_ name: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: name).font(.system(size: 17, weight: .medium))
-                .foregroundColor(on ? .yellow : .white).frame(width: 42, height: 42)
+                .foregroundColor(on ? .yellow : .white).frame(width: 44, height: 44)
         }.glass()
+    }
+    private func tag(_ text: String, _ color: Color = .white) -> some View {
+        Text(text).font(.system(size: 13, weight: .semibold)).foregroundColor(color)
+            .padding(.horizontal, 14).padding(.vertical, 8).glass()
+    }
+
+    private var viewfinder: some View {
+        GeometryReader { g in
+            let h: CGFloat = cam.classic ? 1440 : 1920
+            let k = cam.classic ? min(g.size.width / 1080, g.size.height / h) : max(g.size.width / 1080, g.size.height / h)
+            let r = CGRect(x: (g.size.width - 1080 * k) / 2, y: (g.size.height - h * k) / 2, width: 1080 * k, height: h * k)
+            ZStack {
+                Preview(layer: cam.display, fill: !cam.classic)
+                if grid {
+                    Path { p in
+                        for i in 1...2 {
+                            let x = r.minX + r.width * CGFloat(i) / 3, y = r.minY + r.height * CGFloat(i) / 3
+                            p.move(to: CGPoint(x: x, y: r.minY)); p.addLine(to: CGPoint(x: x, y: r.maxY))
+                            p.move(to: CGPoint(x: r.minX, y: y)); p.addLine(to: CGPoint(x: r.maxX, y: y))
+                        }
+                    }.stroke(Color.white.opacity(0.35), lineWidth: 1)
+                }
+                Color.clear.contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { _ in if pressStart == nil { pressStart = Date() } }
+                        .onEnded { v in
+                            let long = Date().timeIntervalSince(pressStart ?? Date()) > 0.5
+                            pressStart = nil
+                            cam.tap(CGPoint(x: (v.location.x - r.minX) / r.width, y: (v.location.y - r.minY) / r.height))
+                            box = v.location
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { if box == v.location { box = nil } }
+                            if long { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { cam.toggleLock() } }
+                        })
+                if let b = box {
+                    Rectangle().stroke(Color.yellow, lineWidth: 1.5).frame(width: 72, height: 72)
+                        .position(b).allowsHitTesting(false)
+                }
+            }
+        }.ignoresSafeArea()
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+            viewfinder
             VStack(spacing: 10) {
                 HStack {
                     icon(cam.torch ? "bolt.fill" : "bolt.slash.fill", cam.torch) { cam.torch.toggle() }
                     Spacer()
-                    Text(cam.hdr ? "HDR10 · 30" : "HD · 30").font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 14).padding(.vertical, 8).glass()
+                    tag(["HD · 30", "HDR10 · 30", "Dolby Vision · 30"][cam.hdr])
                     Spacer()
-                    HStack(spacing: 8) {
-                        icon("grid", grid) { grid.toggle() }
-                        icon("gearshape", settings) { settings = true }
+                    icon("grid", grid) { grid.toggle() }
+                    icon("gearshape", settings) { settings = true }
+                }
+                if cam.recording {
+                    TimelineView(.periodic(from: cam.recordStart, by: 1)) { t in
+                        let n = max(0, Int(t.date.timeIntervalSince(cam.recordStart).rounded()))
+                        Text(String(format: "%02d:%02d:%02d", n / 3600, n / 60 % 60, n % 60))
+                            .monospacedDigit().padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.red).cornerRadius(5)
                     }
-                }.padding(.horizontal, 16)
+                }
+                if cam.locked { tag("AE/AF LOCK", .yellow) }
+                Spacer()
 
-                Preview(layer: cam.display)
-                .overlay(GeometryReader { g in
-                    ZStack {
-                        if grid {
-                            Path { p in
-                                for i in 1...2 {
-                                    let x = g.size.width * CGFloat(i) / 3, y = g.size.height * CGFloat(i) / 3
-                                    p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: g.size.height))
-                                    p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: g.size.width, y: y))
-                                }
-                            }.stroke(Color.white.opacity(0.4), lineWidth: 1)
-                        }
-                        Color.clear.contentShape(Rectangle())
-                            .gesture(DragGesture(minimumDistance: 0)
-                                .onChanged { _ in if pressStart == nil { pressStart = Date() } }
-                                .onEnded { v in
-                                    let long = Date().timeIntervalSince(pressStart ?? Date()) > 0.5
-                                    pressStart = nil
-                                    cam.tap(CGPoint(x: v.location.x / g.size.width, y: v.location.y / g.size.height))
-                                    if long { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { cam.toggleLock() } }
-                                })
-                    }
-                })
-                .aspectRatio(9.0 / 16.0, contentMode: .fit)
-                .overlay(VStack(spacing: 6) {
-                    if cam.recording {
-                        TimelineView(.periodic(from: cam.recordStart, by: 1)) { t in
-                            let n = max(0, Int(t.date.timeIntervalSince(cam.recordStart).rounded()))
-                            Text(String(format: "%02d:%02d:%02d", n / 3600, n / 60 % 60, n % 60))
-                                .monospacedDigit().padding(.horizontal, 8).padding(.vertical, 3)
-                                .background(Color.red).cornerRadius(5)
-                        }
-                    }
-                    if cam.locked {
-                        Text("AE/AF LOCK").foregroundColor(.black).padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(Color.yellow).cornerRadius(4)
-                    }
-                }.font(.system(size: 13, weight: .semibold)).padding(.top, 8), alignment: .top)
-                .overlay(HStack(spacing: 6) {
+                HStack(spacing: 6) {
                     ForEach([1.0, 2.0, 3.0], id: \.self) { z in
                         Button { cam.zoom = z } label: {
                             Text(cam.zoom == z ? "\(Int(z))×" : "\(Int(z))")
-                                .font(.system(size: cam.zoom == z ? 14 : 12, weight: .semibold, design: .rounded))
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
                                 .foregroundColor(cam.zoom == z ? .yellow : .white)
                                 .frame(width: cam.zoom == z ? 38 : 30, height: cam.zoom == z ? 38 : 30)
                                 .background(Circle().fill(Color.black.opacity(0.4)))
                         }
                     }
-                }.padding(4).glass().padding(.bottom, 10), alignment: .bottom)
+                }.padding(4).glass()
 
-                Group {
-                    if panel == 1 {
-                        HStack { Text("ƒ"); Slider(value: $cam.blur, in: 0...24) }
-                    } else if panel == 2 {
-                        HStack { Text(String(format: "%+.1f", cam.exposure)).monospacedDigit(); Slider(value: $cam.exposure, in: -2...2) }
-                    } else {
-                        Text(cam.status)
+                if panel == 1 {
+                    HStack { Text("ƒ"); Slider(value: $cam.blur, in: 0...24) }.padding(.horizontal, 16).padding(.vertical, 4).glass()
+                } else if panel == 2 {
+                    HStack { Text(String(format: "%+.1f", cam.exposure)).monospacedDigit(); Slider(value: $cam.exposure, in: -2...2) }
+                        .padding(.horizontal, 16).padding(.vertical, 4).glass()
+                } else if panel == 3 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack { ForEach(Camera.styles, id: \.self) { n in
+                            Button { cam.style = n } label: { tag(n, cam.style == n ? .yellow : .white) }
+                        } }
                     }
+                } else {
+                    Text(cam.status).font(.system(size: 12, weight: .semibold)).shadow(radius: 3)
                 }
-                .font(.system(size: 13, weight: .semibold)).accentColor(.yellow)
-                .frame(height: 34).padding(.horizontal, 24)
 
                 HStack {
                     icon("f.cursive", panel == 1) { panel = panel == 1 ? 0 : 1 }
-                    Spacer()
-                    Text("CINEMATIC").font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.yellow).padding(.horizontal, 16).padding(.vertical, 8).glass()
-                    Spacer()
                     icon("plusminus.circle", panel == 2) { panel = panel == 2 ? 0 : 2 }
-                }.padding(.horizontal, 32)
-
-                HStack {
-                    Button { if let u = URL(string: "photos-redirect://") { UIApplication.shared.open(u) } } label: {
-                        Group {
-                            if let t = cam.thumbnail { Image(uiImage: t).resizable().scaledToFill() }
-                            else { Color.white.opacity(0.15) }
-                        }.frame(width: 48, height: 48).clipShape(Circle())
-                    }
                     Spacer()
+                    tag("CINEMATIC", .yellow)
+                    Spacer()
+                    icon("camera.filters", panel == 3) { panel = panel == 3 ? 0 : 3 }
+                    icon(cam.locked ? "lock.fill" : "lock.open", cam.locked) { cam.toggleLock() }
+                }
+
+                ZStack {
                     Button(action: cam.toggle) {
-                        RoundedRectangle(cornerRadius: cam.recording ? 7 : 31)
-                            .fill(Color.red)
+                        RoundedRectangle(cornerRadius: cam.recording ? 7 : 31).fill(Color.red)
                             .frame(width: cam.recording ? 32 : 62, height: cam.recording ? 32 : 62)
                             .frame(width: 72, height: 72)
                             .overlay(Circle().stroke(Color.white, lineWidth: 4))
                     }
-                    Spacer()
-                    icon(cam.locked ? "lock.fill" : "lock.open", cam.locked) { cam.toggleLock() }
-                        .frame(width: 48, height: 48)
-                }.padding(.horizontal, 28)
-
-                Text("VERYCAMid · by veryF28MaduraKombangan").font(.system(size: 10)).foregroundColor(.gray)
-            }
+                    HStack {
+                        Button { if let u = URL(string: "photos-redirect://") { UIApplication.shared.open(u) } } label: {
+                            Group {
+                                if let t = cam.thumbnail { Image(uiImage: t).resizable().scaledToFill() }
+                                else { Color.white.opacity(0.15) }
+                            }.frame(width: 48, height: 48).clipShape(Circle())
+                        }
+                        Spacer()
+                    }.padding(.horizontal, 12)
+                }
+            }.padding(.horizontal, 16).padding(.bottom, 8)
         }
-        .foregroundColor(.white)
+        .foregroundColor(.white).accentColor(.yellow)
         .preferredColorScheme(.dark)
         .animation(.spring(response: 0.3), value: cam.zoom)
         .onAppear(perform: cam.start)
-        .sheet(isPresented: $settings) {
-            NavigationView {
-                Form {
-                    Section(footer: Text("Converts SDR to 10-bit HDR10 while recording. The preview stays SDR. Makes your iPhone heat up faster and drains more battery.")) {
-                        Toggle("HDR10 video", isOn: $cam.hdr).disabled(cam.recording)
+        .sheet(isPresented: $settings) { settingsView }
+    }
+
+    private var settingsView: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("HDR Options"), footer: Text("Converted from SDR, preview stays SDR. On iPhones older than 12, Dolby Vision may be saved as standard HLG HDR.")) {
+                    Picker("HDR", selection: $cam.hdr) {
+                        Text("Off").tag(0)
+                        Text("HDR10").tag(1)
+                        Text("Dolby Vision").tag(2)
+                    }.pickerStyle(.segmented).disabled(cam.recording)
+                }
+                Section(header: Text("Aspect ratio")) {
+                    Picker("Ratio", selection: $cam.classic) {
+                        Text("16:9 Full").tag(false)
+                        Text("4:3").tag(true)
+                    }.pickerStyle(.segmented).disabled(cam.recording)
+                }
+                Section {
+                    NavigationLink("About iPhone") {
+                        List(Device.info, id: \.0) { row in
+                            HStack { Text(row.0); Spacer(); Text(row.1).foregroundColor(.secondary).multilineTextAlignment(.trailing) }
+                        }.navigationTitle("About iPhone")
                     }
                 }
-                .navigationTitle("Settings")
-                .toolbar { Button("Done") { settings = false } }
-                .alert("Heat warning", isPresented: $heatWarning) {
-                    Button("Keep on") {}
-                    Button("Turn off", role: .cancel) { cam.hdr = false }
-                } message: {
-                    Text("HDR10 makes your iPhone heat up faster. Stop recording if it gets hot.")
-                }
-                .onChange(of: cam.hdr) { on in if on { heatWarning = true } }
+                Section { Text("VERYCAMid · by veryF28MaduraKombangan").foregroundColor(.secondary) }
             }
+            .navigationTitle("Settings")
+            .toolbar { Button("Done") { settings = false } }
+            .alert("Heat warning", isPresented: $warning) {
+                Button("Keep on") {}
+                Button("Turn off", role: .cancel) { cam.hdr = 0 }
+            } message: {
+                Text("\(cam.hdr == 2 ? "Dolby Vision" : "HDR10") makes your iPhone heat up faster and drains more battery.\(cam.hdr == 2 && Device.major < 13 ? " This iPhone is older than iPhone 12, so the video may show as HLG HDR instead of Dolby Vision." : "")")
+            }
+            .onChange(of: cam.hdr) { v in if v > 0 { warning = true } }
         }
+    }
+}
+
+enum Device {
+    static var id: String {
+        var u = utsname(); uname(&u)
+        return withUnsafeBytes(of: &u.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+    static var major: Int { Int(id.dropFirst(6).prefix { $0.isNumber }) ?? 0 }
+    static let models: [String: String] = [
+        "9,2": "7 Plus|A10", "9,4": "7 Plus|A10", "10,2": "8 Plus|A11", "10,5": "8 Plus|A11", "10,3": "X|A11", "10,6": "X|A11",
+        "11,2": "XS|A12", "11,4": "XS Max|A12", "11,6": "XS Max|A12", "12,1": "11|A13", "12,3": "11 Pro|A13", "12,5": "11 Pro Max|A13",
+        "13,1": "12 mini|A14", "13,2": "12|A14", "13,3": "12 Pro|A14", "13,4": "12 Pro Max|A14",
+        "14,4": "13 mini|A15", "14,5": "13|A15", "14,2": "13 Pro|A15", "14,3": "13 Pro Max|A15", "14,7": "14|A15", "14,8": "14 Plus|A15",
+        "15,2": "14 Pro|A16", "15,3": "14 Pro Max|A16", "15,4": "15|A16", "15,5": "15 Plus|A16", "16,1": "15 Pro|A17 Pro", "16,2": "15 Pro Max|A17 Pro",
+        "17,3": "16|A18", "17,4": "16 Plus|A18", "17,1": "16 Pro|A18 Pro", "17,2": "16 Pro Max|A18 Pro",
+        "18,3": "17|A19", "18,1": "17 Pro|A19 Pro", "18,2": "17 Pro Max|A19 Pro"]
+    static var info: [(String, String)] {
+        let m = models[String(id.dropFirst(6))]?.split(separator: "|").map(String.init)
+        let disk = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
+        func gb(_ key: FileAttributeKey) -> String { "\((disk?[key] as? Int64 ?? 0) / 1_000_000_000) GB" }
+        let screen = UIScreen.main
+        var rows = [
+            ("Model", m.map { "iPhone " + $0[0] } ?? id), ("Chip", m?[1] ?? "Unknown"),
+            ("iOS", UIDevice.current.systemVersion),
+            ("RAM", String(format: "%.0f GB", Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)),
+            ("Storage", gb(.systemSize)), ("Free", gb(.systemFreeSize)),
+            ("Screen", "\(Int(screen.nativeBounds.width))×\(Int(screen.nativeBounds.height)), \(screen.maximumFramesPerSecond) Hz"),
+            ("Audio output", AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portName).joined(separator: ", "))]
+        let found = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera, .builtInTrueDepthCamera], mediaType: .video, position: .unspecified)
+        for c in found.devices { rows.append((c.localizedName, String(format: "ƒ/%.1f", c.lensAperture))) }
+        return rows
     }
 }
