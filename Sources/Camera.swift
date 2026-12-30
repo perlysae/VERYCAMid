@@ -5,7 +5,7 @@ import UIKit
 import VideoToolbox
 import Vision
 
-final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureMetadataOutputObjectsDelegate {
+final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureMetadataOutputObjectsDelegate {
     @Published var status = "Loading..."
     @Published var recording = false
     @Published var zoom = 1.0
