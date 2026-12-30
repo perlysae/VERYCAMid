@@ -5,15 +5,10 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - name: Icon
-        run: |
-          D=Sources/Assets.xcassets/AppIcon.appiconset
-          mkdir -p $D && cp AppIcon.png $D/
-          echo '{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > $D/Contents.json
       - run: brew install xcodegen && xcodegen
       - name: Build
         run: |
-          xcodebuild -project VERYCAMid.xcodeproj -scheme VERYCAMid -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon > log.txt 2>&1 || { echo "===== ERRORS ====="; grep -A4 "error:" log.txt | head -60; exit 1; }
+          xcodebuild -project VERYCAMid.xcodeproj -scheme VERYCAMid -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO > log.txt 2>&1 || { echo "===== ERRORS ====="; grep -A4 "error:" log.txt | head -60; exit 1; }
       - run: mkdir Payload && cp -r build/Build/Products/Release-iphoneos/VERYCAMid.app Payload/ && zip -r VERYCAMid.ipa Payload
       - uses: actions/upload-artifact@v4
         with: {name: VERYCAMid-ipa, path: VERYCAMid.ipa}
