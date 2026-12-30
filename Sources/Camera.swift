@@ -374,6 +374,34 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         }
     }
 
+    // focus stays on the tapped subject while it or the phone moves
+    private func follow(_ pixels: CVPixelBuffer) {
+        guard let last = tracked else { return }
+        let request = VNTrackObjectRequest(detectedObjectObservation: last)
+        request.trackingLevel = .fast
+        try? tracker.perform([request], on: pixels)
+        guard let next = request.results?.first as? VNDetectedObjectObservation, next.confidence > 0.3 else {
+            tracked = nil
+            return
+        }
+        tracked = next
+        point = CGPoint(x: next.boundingBox.midX, y: 1 - next.boundingBox.midY)
+    }
+
+    private func nativeFocus(locked: Bool) {
+        guard #available(iOS 26.0, *), let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        let p = CGPoint(x: point.y, y: 1 - point.x)
+        if locked { d.setCinematicVideoFixedFocus(at: p, focusMode: .strong) }
+        else { d.setCinematicVideoTrackingFocus(at: p, focusMode: .weak) }
+        d.unlockForConfiguration()
+    }
+
+    // slider 0...24 maps to f-stop: more blur = smaller number
+    private func setAperture(_ v: Double) {
+        guard #available(iOS 26.0, *), native, let i = input, i.isCinematicVideoCaptureEnabled, let f = device?.activeFormat else { return }
+        i.simulatedAperture = f.maxSimulatedAperture - Float(v / 24) * (f.maxSimulatedAperture - f.minSimulatedAperture)
+    }
+
     private func styled(_ i: CIImage) -> CIImage {
         // red, blue, saturation, contrast, gamma
         let table: [String: (CGFloat, CGFloat, Double, Double, Double)] = [
