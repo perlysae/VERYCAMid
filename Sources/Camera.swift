@@ -85,6 +85,21 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         }
     }
 
+    @Published var uhd = UserDefaults.standard.bool(forKey: "4k") {
+        didSet { let v = uhd; UserDefaults.standard.set(v, forKey: "4k"); queue.async { self.uhdOn = v } }
+    }
+    private var uhdOn = UserDefaults.standard.bool(forKey: "4k")
+    @Published var film = UserDefaults.standard.bool(forKey: "24fps") {
+        didSet { let v = film; UserDefaults.standard.set(v, forKey: "24fps"); queue.async { self.filmOn = v; self.setFPS() } }
+    }
+    private var filmOn = UserDefaults.standard.bool(forKey: "24fps")
+    private var fps: Int { filmOn && !native ? 24 : 30 }   // Apple Cinematic only runs at 30
+    private func setFPS() {
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        d.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        d.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        d.unlockForConfiguration()
+    }
     private var depthHistory: [Float32] = []
     private var aiMask: CIImage?
     private var objectBusy = false
@@ -228,8 +243,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
             CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DisparityFloat16
         } ?? format.supportedDepthDataFormats.last
         }
-        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: native ? 30 : 24)
-        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: native ? 30 : 24)
+        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
         if !native { device.videoZoomFactor = format.videoMinZoomFactorForDepthDataDelivery }
         device.unlockForConfiguration()
         if #available(iOS 26.0, *), native {
@@ -271,7 +286,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         hdrPool = make(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 1920)
         hdrPool43 = make(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 1440)
         session.startRunning()
-        say(native ? "Apple Cinematic · tap to focus" : "1080p 24fps · tap to focus")
+        say(native ? "Apple Cinematic · tap to focus" : "Tap to focus")
     }
 
     func dataOutputSynchronizer(_ s: AVCaptureDataOutputSynchronizer, didOutput data: AVCaptureSynchronizedDataCollection) {
@@ -337,7 +352,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
 
         // zoom 1x / 3x lewat crop, lalu skala ke 1080x1920
         let e = image.extent
-        smoothZoom += (CGFloat(zoom) - smoothZoom) * 0.18
+        smoothZoom += (CGFloat(zoom) - smoothZoom) * 0.35
         let z = smoothZoom
         if portraitOn { image = lit(image) }
         let cw = min(e.width, e.height * 1080 / outH) / z
@@ -546,7 +561,16 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
             guard let w = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return }
             var videoSettings: [String: Any] = [
                 AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1080, AVVideoHeightKey: Int(image.extent.height),
-                AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 20_000_000, AVVideoExpectedSourceFrameRateKey: native ? 30 : 24]]
+                AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 20_000_000, AVVideoExpectedSourceFrameRateKey: fps]]
+            if uhdOn {
+                videoSettings[AVVideoWidthKey] = 2160
+                videoSettings[AVVideoHeightKey] = Int(image.extent.height) * 2
+                videoSettings[AVVideoCompressionPropertiesKey] = [
+                    AVVideoAverageBitRateKey: 45_000_000, AVVideoExpectedSourceFrameRateKey: fps]
+                if !w.canApply(outputSettings: videoSettings, forMediaType: .video) {
+                    videoSettings[AVVideoCodecKey] = AVVideoCodecType.hevc
+                }
+            }
             recordingHDR = false
             if hdrMode > 0 {
                 var h = videoSettings
@@ -556,7 +580,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
                     AVVideoTransferFunctionKey: hdrMode == 2 ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ,
                     AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020]
                 h[AVVideoCompressionPropertiesKey] = [
-                    AVVideoAverageBitRateKey: 20_000_000, AVVideoExpectedSourceFrameRateKey: native ? 30 : 24,
+                    AVVideoAverageBitRateKey: uhdOn ? 45_000_000 : 20_000_000, AVVideoExpectedSourceFrameRateKey: fps,
                     AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String] as [String: Any]
                 if hdrMode == 2, var c = h[AVVideoCompressionPropertiesKey] as? [String: Any] {
                     // ask VideoToolbox to generate Dolby Vision 8.4 metadata

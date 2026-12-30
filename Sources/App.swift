@@ -43,6 +43,9 @@ struct ContentView: View {
     @State private var settings = false
     @State private var warning = false
     @State private var menu = false
+    @State private var uhdWarning = false
+    @State private var dial = false
+    @State private var dialStart: Double?
     @State private var timer = 0
     @State private var count = 0
     @State private var panel = 0   // 1 blur, 2 exposure, 3 styles
@@ -159,15 +162,67 @@ struct ContentView: View {
         }
     }
 
-    private var zoomButton: some View {
-        Button {
-            let next: [Double] = [2, 3, 5]
-            cam.zoom = next.first { $0 > cam.zoom + 0.05 } ?? 1
-        } label: {
-            Text(String(format: cam.zoom == cam.zoom.rounded() ? "%.0f×" : "%.1f×", cam.zoom))
-                .font(.system(size: 15, weight: .semibold, design: .rounded)).monospacedDigit()
-                .foregroundColor(.yellow).frame(width: 52, height: 52)
-        }.glass()
+    private var zoomPill: some View {
+        HStack(spacing: 8) {
+            ForEach([1.0, 2.0, 3.0], id: \.self) { z in
+                let on = cam.zoom >= z && cam.zoom < (z == 3 ? 6 : z + 1)
+                Text(on ? String(format: cam.zoom == z ? "%.0f×" : "%.1f×", cam.zoom) : "\(Int(z))")
+                    .font(.system(size: on ? 13 : 12, weight: .semibold, design: .rounded)).monospacedDigit()
+                    .foregroundColor(on ? .yellow : .white)
+                    .frame(width: on ? 40 : 30, height: on ? 40 : 30)
+                    .background(Circle().fill(Color.black.opacity(0.4)))
+                    .contentShape(Circle())
+                    .onTapGesture { cam.zoom = z }
+            }
+        }.padding(4).frame(height: 48).glass()
+    }
+
+    private var zoomDial: some View {
+        GeometryReader { g in
+            Canvas { c, size in
+                let r = size.width * 0.72
+                let center = CGPoint(x: size.width / 2, y: r + 8)
+                c.fill(Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)),
+                       with: .color(.black.opacity(0.5)))
+                let now = log(cam.zoom) / log(5.0)
+                for i in 0...80 {
+                    let z = 1 + Double(i) / 20
+                    let a = (log(z) / log(5.0) - now) * 1.5
+                    if abs(a) > 0.75 { continue }
+                    let big = i % 20 == 0
+                    func point(_ d: CGFloat) -> CGPoint {
+                        CGPoint(x: center.x + CGFloat(sin(a)) * (r - d), y: center.y - CGFloat(cos(a)) * (r - d))
+                    }
+                    var line = Path(); line.move(to: point(6)); line.addLine(to: point(big ? 24 : 16))
+                    c.stroke(line, with: .color(.white.opacity(big ? 1 : 0.45)), lineWidth: big ? 2 : 1)
+                    if big { c.draw(Text("\(Int(z))").font(.system(size: 14, weight: .semibold)).foregroundColor(.white), at: point(40))
+                        c.draw(Text("\(Int(z) * 26)MM").font(.system(size: 9, weight: .medium)).foregroundColor(.white.opacity(0.5)), at: point(56)) }
+                }
+                var mark = Path()
+                mark.move(to: CGPoint(x: center.x - 5, y: 0)); mark.addLine(to: CGPoint(x: center.x + 5, y: 0))
+                mark.addLine(to: CGPoint(x: center.x, y: 16)); mark.closeSubpath()
+                c.fill(mark, with: .color(.yellow))
+                c.draw(Text(String(format: "%.1f×", cam.zoom)).font(.system(size: 16, weight: .semibold)).foregroundColor(.yellow),
+                       at: CGPoint(x: center.x, y: 66))
+            }
+        }.frame(height: 110).clipped()
+    }
+
+    private var zoomControl: some View {
+        ZStack {
+            if dial { zoomDial.transition(.opacity) } else { zoomPill }
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 6)
+            .onChanged { v in
+                if dialStart == nil { dialStart = cam.zoom; dial = true }
+                cam.zoom = max(1, min(5, (dialStart ?? 1) * pow(5, -Double(v.translation.width) / 260)))
+            }
+            .onEnded { _ in
+                dialStart = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if dialStart == nil { dial = false } }
+            })
     }
 
     private func item(_ name: String, _ title: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
@@ -265,10 +320,10 @@ struct ContentView: View {
                 Spacer()
                 if count > 0 { Text("\(count)").font(.system(size: 80, weight: .bold)); Spacer() }
                 panelView
+                zoomControl
                 ZStack {
                     shutter
                     HStack {
-                        zoomButton
                         Spacer()
                         icon("circle.grid.3x3.fill", menu) { menu.toggle(); panel = 0 }
                     }.padding(.horizontal, 12)
@@ -279,6 +334,8 @@ struct ContentView: View {
         .foregroundColor(.white).accentColor(.yellow)
         .preferredColorScheme(.dark)
         .animation(.spring(response: 0.3), value: menu)
+        .animation(.easeOut(duration: 0.2), value: dial)
+        .animation(.spring(response: 0.3), value: cam.zoom)
         .onAppear(perform: cam.start)
         .sheet(isPresented: $settings) { settingsView }
     }
@@ -292,6 +349,23 @@ struct ContentView: View {
                         Text("HDR10").tag(1)
                         Text("Dolby Vision").tag(2)
                     }.pickerStyle(.segmented).disabled(cam.recording)
+                }
+                Section(header: Text("Cinematic resolution"), footer: Text("4K is upscaled from 1080p. Apple Cinematic always records at 30fps.")) {
+                    Picker("Resolution", selection: Binding(
+                        get: { (cam.uhd ? 2 : 0) + (cam.film ? 0 : 1) },
+                        set: { cam.uhd = $0 >= 2; cam.film = $0 % 2 == 0 })) {
+                        Text("1080p 24fps").tag(0)
+                        Text("1080p 30fps").tag(1)
+                        Text("4K 24fps").tag(2)
+                        Text("4K 30fps").tag(3)
+                    }.pickerStyle(.inline).labelsHidden().disabled(cam.recording)
+                }
+                .onChange(of: [cam.uhd, cam.film]) { v in if v[0] { uhdWarning = true } }
+                .alert("4K warning", isPresented: $uhdWarning) {
+                    Button("Use 4K anyway") {}
+                    Button("Stay on 1080p", role: .cancel) { cam.uhd = false }
+                } message: {
+                    Text("4K \(cam.film ? "24" : "30")fps on this app is upscaled from 1080p, so it does not add real detail. It may cause stutter, heat, battery drain and much larger files.")
                 }
                 Section(header: Text("Aspect ratio")) {
                     Picker("Ratio", selection: $cam.classic) {
