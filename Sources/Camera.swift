@@ -231,7 +231,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureDataOutputSynchronizerD
         if let d = depthData, !d.depthDataWasDropped {
             let map = d.depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32).depthDataMap
             updateFocus(map)
-            var m = cleaned(map)
+            let m = cleaned(map)
             // blur grows with distance from the focus plane, relative to the subject
             let k = 2.5 / CGFloat(max(focus, 0.3))
             func side(_ sign: CGFloat) -> CIImage {
