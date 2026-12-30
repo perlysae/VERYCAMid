@@ -39,6 +39,7 @@ struct ContentView: View {
     @State private var grid = false
     @State private var pressStart: Date?
     @State private var box: CGPoint?
+    @State private var zoomStart: Double?
     @State private var settings = false
     @State private var warning = false
     @State private var panel = 0   // 1 blur, 2 exposure, 3 styles
@@ -86,7 +87,35 @@ struct ContentView: View {
                         .position(b).allowsHitTesting(false)
                 }
             }
+            .simultaneousGesture(MagnificationGesture()
+                .onChanged { m in
+                    if zoomStart == nil { zoomStart = cam.zoom }
+                    cam.zoom = max(1, min(3, (zoomStart ?? 1) * Double(m)))
+                }
+                .onEnded { _ in zoomStart = nil })
         }.ignoresSafeArea()
+    }
+
+    private var stylePanel: some View {
+        VStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack { ForEach(Camera.styles, id: \.self) { n in
+                    Button { cam.style = n; cam.pad = .zero; cam.amount = 1 } label: { tag(n, cam.style == n ? .yellow : .white) }
+                } }
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: 22).fill(LinearGradient(colors: [.blue.opacity(0.5), .black.opacity(0.6), .orange.opacity(0.5)], startPoint: .leading, endPoint: .trailing))
+                VStack(spacing: 11) { ForEach(0..<9, id: \.self) { _ in
+                    HStack(spacing: 11) { ForEach(0..<9, id: \.self) { _ in Circle().fill(Color.white.opacity(0.35)).frame(width: 3, height: 3) } }
+                } }
+                Circle().fill(Color.white).frame(width: 22, height: 22).offset(x: cam.pad.x * 60, y: -cam.pad.y * 60)
+            }
+            .frame(width: 140, height: 140).contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                cam.pad = CGPoint(x: max(-1, min(1, (v.location.x - 70) / 60)), y: max(-1, min(1, (70 - v.location.y) / 60)))
+            })
+            HStack { Text("−"); Slider(value: $cam.amount, in: 0...1); Text("+") }
+        }.padding(10).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28))
     }
 
     var body: some View {
@@ -115,15 +144,22 @@ struct ContentView: View {
 
                 HStack(spacing: 6) {
                     ForEach([1.0, 2.0, 3.0], id: \.self) { z in
-                        Button { cam.zoom = z } label: {
-                            Text(cam.zoom == z ? "\(Int(z))×" : "\(Int(z))")
-                                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                .foregroundColor(cam.zoom == z ? .yellow : .white)
-                                .frame(width: cam.zoom == z ? 38 : 30, height: cam.zoom == z ? 38 : 30)
-                                .background(Circle().fill(Color.black.opacity(0.4)))
-                        }
+                        let on = cam.zoom >= z && cam.zoom < z + 1
+                        Text(on ? String(format: "%.1f×", cam.zoom) : "\(Int(z))")
+                            .font(.system(size: on ? 12 : 13, weight: .semibold, design: .rounded))
+                            .foregroundColor(on ? .yellow : .white)
+                            .frame(width: on ? 40 : 30, height: on ? 40 : 30)
+                            .background(Circle().fill(Color.black.opacity(0.4)))
+                            .onTapGesture { cam.zoom = z }
                     }
                 }.padding(4).glass()
+                // slide across the zoom pill for smooth 1x to 3x
+                .simultaneousGesture(DragGesture(minimumDistance: 8)
+                    .onChanged { v in
+                        if zoomStart == nil { zoomStart = cam.zoom }
+                        cam.zoom = max(1, min(3, (zoomStart ?? 1) + Double(v.translation.width) / 80))
+                    }
+                    .onEnded { _ in zoomStart = nil })
 
                 if panel == 1 {
                     HStack { Text("ƒ"); Slider(value: $cam.blur, in: 0...24) }.padding(.horizontal, 16).padding(.vertical, 4).glass()
@@ -131,11 +167,7 @@ struct ContentView: View {
                     HStack { Text(String(format: "%+.1f", cam.exposure)).monospacedDigit(); Slider(value: $cam.exposure, in: -2...2) }
                         .padding(.horizontal, 16).padding(.vertical, 4).glass()
                 } else if panel == 3 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack { ForEach(Camera.styles, id: \.self) { n in
-                            Button { cam.style = n } label: { tag(n, cam.style == n ? .yellow : .white) }
-                        } }
-                    }
+                    stylePanel
                 } else {
                     Text(cam.status).font(.system(size: 12, weight: .semibold)).shadow(radius: 3)
                 }
