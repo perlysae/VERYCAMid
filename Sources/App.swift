@@ -115,6 +115,14 @@ struct ContentView: View {
                 cam.pad = CGPoint(x: max(-1, min(1, (v.location.x - 70) / 60)), y: max(-1, min(1, (70 - v.location.y) / 60)))
             })
             HStack { Text("−"); Slider(value: $cam.amount, in: 0...1); Text("+") }
+            HStack { ForEach(["Standard", "Smooth", "Halation", "Film", "Grain"], id: \.self) { n in
+                Button(n) { cam.tone = n }.font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(cam.tone == n ? .yellow : .white).frame(maxWidth: .infinity)
+            } }
+            HStack { ForEach([("Auto WB", Float(0)), ("Indoor", 3200), ("Daylight", 5500), ("Cloudy", 6500)], id: \.0) { n, k in
+                Button(n) { cam.kelvin = k }.font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(cam.kelvin == k ? .yellow : .white).frame(maxWidth: .infinity)
+            } }
         }.padding(10).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28))
     }
 
